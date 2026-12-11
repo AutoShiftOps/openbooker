@@ -64,6 +64,8 @@ const { bypassGate } = require('./lib/bypassGate');
   assert.ok(text.includes('Test Business'), 'uses the business name: ' + text);
   assert.ok(text.includes('P.S.'), 'adds the offers question for a never-asked client');
   await page.waitForSelector('#thanks-card');
+  // The booking's own WhatsApp button also gets the +1 country code
+  assert.strictEqual(await page.locator('a.link-btn--whatsapp').getAttribute('href'), 'https://wa.me/14165550199');
   assert.ok((await page.locator('#thanks-card').textContent()).includes('Opened in WhatsApp'));
   assert.ok((await page.locator('#consent-card').textContent()).includes('Asked'), 'client is now marked as asked');
   const appt = await page.evaluate(() => state.appointments.find(a => a.id === 'a1'));

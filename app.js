@@ -1922,7 +1922,7 @@ function computeVals(){
     priceLabel: detailRec.price ? `${currency}${detailRec.price}` : '',
     done: detailRec.status === 'done',
     telLink: `tel:${detailRec.phone || ''}`,
-    waLink: `https://wa.me/${(detailRec.phone||'').replace(/\D/g,'')}`,
+    waLink: `https://wa.me/${waNumber(detailRec.phone)}`, // country code added, like the thank-you links
     mapLink: `https://maps.google.com/?q=${encodeURIComponent(detailRec.address || '')}`,
     gcalLink: gcalLink(detailRec),
     cancelled: detailRec.status === 'cancelled',

@@ -1,7 +1,7 @@
 {
   "name": "openbooker-functions",
   "description": "Scheduled appointment reminders + Stripe subscription billing for openbooker",
-  "engines": { "node": "20" },
+  "engines": { "node": "22" },
   "main": "index.js",
   "dependencies": {
     "firebase-admin": "^12.1.0",
