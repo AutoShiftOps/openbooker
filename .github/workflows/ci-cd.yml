@@ -52,7 +52,7 @@ jobs:
           node --check app.js
           node --check sw.js
           node --check functions/index.js
-          node --check functions/stripe.js
+          node --check functions-billing/stripe.js
       - name: Install test dependencies
         working-directory: tests
         run: |
@@ -116,4 +116,4 @@ jobs:
         if: steps.changes.outputs.functions == 'true' || inputs.deploy_functions
         run: |
           (cd functions && npm ci)
-          firebase deploy --only functions --project "$FIREBASE_PROJECT" --non-interactive
+          firebase deploy --only functions:default --project "$FIREBASE_PROJECT" --non-interactive

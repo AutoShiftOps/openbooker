@@ -2,7 +2,7 @@
    Billing Portal session for self-serve manage/cancel, and the webhook that's
    the ONLY writer of /subscriptions/{uid} -- see firestore.rules, which
    refuses that collection any client write at all. Requires admin.initializeApp()
-   to have already run (see index.js, which requires this file after that call). */
+   to have already run (see index.js in this folder, which requires this file after that call). */
 
 const { onCall, onRequest, HttpsError } = require('firebase-functions/v2/https');
 const { defineSecret } = require('firebase-functions/params');

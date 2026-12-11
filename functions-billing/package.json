@@ -1,0 +1,12 @@
+{
+  "name": "openbooker-billing",
+  "description": "Stripe subscription billing for openbooker (separate codebase: deploy with --only functions:billing)",
+  "engines": { "node": "22" },
+  "main": "index.js",
+  "dependencies": {
+    "firebase-admin": "^12.1.0",
+    "firebase-functions": "^5.0.0",
+    "stripe": "^16.0.0"
+  },
+  "private": true
+}

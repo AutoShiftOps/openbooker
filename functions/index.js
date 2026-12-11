@@ -9,9 +9,8 @@ const { DateTime } = require('luxon');
 
 admin.initializeApp();
 
-// Stripe billing functions live in their own file (stripe.js) -- required
-// after initializeApp() since they call admin.firestore() at request time.
-Object.assign(exports, require('./stripe'));
+// Stripe billing is a separate codebase (functions-billing/), so this one
+// deploys without Stripe keys: firebase deploy --only functions:default
 
 const { runReminders } = require('./reminders');
 
