@@ -50,6 +50,7 @@ const VAPID_KEY = 'BEm07yLb3A4FD8a2RggNcZIA-SbuG8fZzDccgtxghLUXVfH6iBsioQPtui32G
 
 const DEFAULT_SERVICES = ['Consultation','Standard appointment','Other'];
 const PAYMENT_METHODS = ['Cash','Interac','Card','Other'];
+const EXPENSE_CATEGORIES = ['Supplies','Equipment','Travel','Rent & utilities','Marketing','Fees','Other'];
 
 const DEFAULT_THANKS_TEMPLATE = 'Hi {name}, thank you for visiting {business} today! It was lovely having you.\n\n{review}';
 const DEFAULT_CONSENT_ASK = 'Would you like to get our offers and new arrivals on WhatsApp? Reply YES to join. You can reply STOP anytime.';
@@ -80,7 +81,8 @@ const LS_KEYS = {
   blockedDates: 'asha_blocked_dates_v1',
   lastBackup: 'asha_last_backup_v1',
   pushToken: 'asha_push_token_v1',
-  businessProfile: 'asha_business_profile_v1'
+  businessProfile: 'asha_business_profile_v1',
+  expenses: 'asha_expenses_v1'
 };
 
 function mergeSingleton(local, cloud){
@@ -590,6 +592,32 @@ function defaultServicePrice(services, name){
   return sv && sv.price !== '' && sv.price != null ? String(sv.price) : '';
 }
 
+// ---- Expenses ----
+// { id, date, amount, category, description, paymentMethod, vendor, notes,
+//   itemId?, qty?, stockAdded?, deleted?, updatedAt }
+// A purchase linked to a stock item adds `stockAdded` to that item's count;
+// editing or deleting the expense reverses exactly that amount. Deletes are
+// kept as `deleted: true` tombstones so the id-based cloud merge spreads the
+// delete instead of bringing the expense back from another device.
+function todayStr(){
+  const n = new Date();
+  return `${n.getFullYear()}-${pad(n.getMonth()+1)}-${pad(n.getDate())}`;
+}
+function emptyExpenseForm(){
+  return { date: todayStr(), amount: '', category: 'Supplies', description: '', itemId: '', qty: '', newItemName: '', newItemUnit: '', paymentMethod: '', vendor: '', notes: '' };
+}
+function liveExpenses(list){
+  return (list || []).filter(e => !e.deleted);
+}
+function adjustStock(inventory, itemId, delta){
+  if (!itemId || !delta) return inventory;
+  return inventory.map(i => i.id === itemId ? { ...i, qty: Math.max(0, (+i.qty || 0) + delta), updatedAt: Date.now() } : i);
+}
+function fmtMoney(currency, n){
+  const r = Math.round((+n || 0) * 100) / 100;
+  return `${currency}${Number.isInteger(r) ? r : r.toFixed(2)}`;
+}
+
 // ---- Client identity ----
 // One person = one phone number. Digits only, and an 11-digit North American
 // number's leading 1 is dropped, so "+1 (416) 555-0199" and "416-555-0199"
@@ -773,7 +801,14 @@ const state = {
   editingClientId: null,
   editClientForm: { name: '', phone: '', address: '' },
   // Completion panel: one price per service when a visit has several
-  pendingItems: []
+  pendingItems: [],
+  // Expenses (Inventory screen, "Expenses" tab)
+  expenses: [],
+  invTab: 'stock',           // 'stock' | 'expenses'
+  expenseFormOpen: false,
+  expenseEditingId: null,
+  expenseForm: { date: '', amount: '', category: 'Supplies', description: '', itemId: '', qty: '', newItemName: '', newItemUnit: '', paymentMethod: '', vendor: '', notes: '' },
+  expenseFilter: 'all'
 };
 
 let auth = null, db = null, fns = null, toastTimer = null;
@@ -815,6 +850,10 @@ function loadPersisted(){
     localStorage.setItem(LS_KEYS.clients, JSON.stringify(state.clients));
   } catch(e) { state.clients = []; }
   try {
+    const raw = localStorage.getItem(LS_KEYS.expenses);
+    state.expenses = raw ? JSON.parse(raw) : [];
+  } catch(e) { state.expenses = []; }
+  try {
     const raw = localStorage.getItem(LS_KEYS.blockedDates);
     state.blockedDates = raw ? JSON.parse(raw) : [];
   } catch(e) { state.blockedDates = []; }
@@ -850,6 +889,12 @@ function persistServices(list){
 function persistClients(list){
   state.clients = list;
   try { localStorage.setItem(LS_KEYS.clients, JSON.stringify(list)); } catch(e) {}
+  pushToCloud();
+  scheduleRender();
+}
+function persistExpenses(list){
+  state.expenses = list;
+  try { localStorage.setItem(LS_KEYS.expenses, JSON.stringify(list)); } catch(e) {}
   pushToCloud();
   scheduleRender();
 }
@@ -911,6 +956,7 @@ function pullFromCloud(uid){
       const mergedClients = mergeById(state.clients, Array.isArray(d.clients) ? d.clients : []);
       const clients = dedupeClients(reconcileClientsFromAppointments(mergedClients, appointments));
       const blockedDates = mergeById(state.blockedDates, Array.isArray(d.blockedDates) ? d.blockedDates : []);
+      const expenses = mergeById(state.expenses, Array.isArray(d.expenses) ? d.expenses : []);
       // Not an array -- a single settings object, so "newer updatedAt wins"
       // rather than the record-list merge rule used above.
       // Defaults underneath so a profile saved before a field existed (e.g. the
@@ -921,6 +967,7 @@ function pullFromCloud(uid){
       state.services = services;
       state.clients = clients;
       state.blockedDates = blockedDates;
+      state.expenses = expenses;
       state.businessProfile = businessProfile;
       try {
         localStorage.setItem(LS_KEYS.appointments, JSON.stringify(appointments));
@@ -928,6 +975,7 @@ function pullFromCloud(uid){
         localStorage.setItem(LS_KEYS.services, JSON.stringify(services));
         localStorage.setItem(LS_KEYS.clients, JSON.stringify(clients));
         localStorage.setItem(LS_KEYS.blockedDates, JSON.stringify(blockedDates));
+        localStorage.setItem(LS_KEYS.expenses, JSON.stringify(expenses));
         localStorage.setItem(LS_KEYS.businessProfile, JSON.stringify(businessProfile));
       } catch(e) {}
       applyAccentColors(businessProfile.accent, businessProfile.accentSoft);
@@ -968,7 +1016,7 @@ function pushToCloud(){
   if (!db || !auth.currentUser) return;
   db.collection('users').doc(auth.currentUser.uid).set({
     appointments: state.appointments, inventory: state.inventory, services: state.services, clients: state.clients,
-    blockedDates: state.blockedDates, businessProfile: state.businessProfile, updatedAt: Date.now()
+    blockedDates: state.blockedDates, businessProfile: state.businessProfile, expenses: state.expenses, updatedAt: Date.now()
   }).catch(() => {});
 }
 function cloudSignIn(isSignUp){
@@ -1155,6 +1203,62 @@ function setClientConsent(clientId, yes){
   persistClients(state.clients.map(c => c.id === clientId ? { ...c, consent: !!yes, consentAnsweredAt: now, updatedAt: now } : c));
 }
 
+// Saves the expense form (new or edit). A purchase linked to a stock item
+// moves that item's count by the quantity bought; on edit the previous
+// adjustment is undone first, so the count never double-counts.
+function saveExpense(){
+  const f = state.expenseForm;
+  const editing = state.expenseEditingId ? state.expenses.find(e => e.id === state.expenseEditingId) : null;
+  if (!f.date) { showToast('Pick the date'); return; }
+  if (f.amount === '' || !isValidPrice(f.amount) || +f.amount <= 0) { showToast('Enter the amount, e.g. 48.50'); return; }
+  let inventory = state.inventory;
+  let itemId = f.itemId || '';
+  if (itemId === '__new') {
+    const name = (f.newItemName || '').trim();
+    if (!name) { showToast('Name the new stock item'); return; }
+    const item = { id: uid('i'), name, qty: 0, threshold: 0, unit: (f.newItemUnit || '').trim(), updatedAt: Date.now() };
+    inventory = [...inventory, item];
+    itemId = item.id;
+  }
+  const item = itemId ? inventory.find(i => i.id === itemId) : null;
+  if (itemId && !item) itemId = '';
+  const qty = itemId && f.qty !== '' ? +f.qty : 0;
+  if (itemId && (!(qty > 0) || !Number.isFinite(qty))) { showToast('Enter how many you bought'); return; }
+  const description = (f.description || '').trim() || (item ? item.name : '');
+  if (!description) { showToast('What was it for?'); return; }
+
+  // undo the old stock change, then apply the new one
+  if (editing && editing.itemId && editing.stockAdded) inventory = adjustStock(inventory, editing.itemId, -editing.stockAdded);
+  if (itemId && qty) {
+    inventory = adjustStock(inventory, itemId, qty);
+    inventory = inventory.map(i => i.id === itemId ? { ...i, lastUnitCost: Math.round((+f.amount / qty) * 100) / 100 } : i);
+  }
+  const now = Date.now();
+  const record = {
+    id: editing ? editing.id : uid('e'),
+    date: f.date, amount: Math.round(+f.amount * 100) / 100,
+    category: f.category || 'Other', description,
+    paymentMethod: f.paymentMethod || '', vendor: (f.vendor || '').trim(), notes: (f.notes || '').trim(),
+    ...(itemId && qty ? { itemId, qty, stockAdded: qty } : {}),
+    updatedAt: now
+  };
+  const list = editing ? state.expenses.map(e => e.id === editing.id ? record : e) : [...state.expenses, record];
+  if (inventory !== state.inventory) persistInventory(inventory);
+  persistExpenses(list);
+  setState({ expenseFormOpen: false, expenseEditingId: null, expenseForm: emptyExpenseForm() });
+  showToast(itemId && qty ? `Saved — ${item.name} stock +${qty}` : 'Expense saved');
+}
+
+function deleteExpense(id){
+  const e = state.expenses.find(x => x.id === id);
+  if (!e) return;
+  if (!confirm(`Delete "${e.description}" (${fmtMoney(state.businessProfile.currency, e.amount)})?${e.stockAdded ? ` This also takes ${e.stockAdded} back off stock.` : ''}`)) return;
+  if (e.itemId && e.stockAdded) persistInventory(adjustStock(state.inventory, e.itemId, -e.stockAdded));
+  persistExpenses(state.expenses.map(x => x.id === id ? { id: x.id, deleted: true, updatedAt: Date.now() } : x));
+  setState({ expenseFormOpen: false, expenseEditingId: null, expenseForm: emptyExpenseForm() });
+  showToast('Expense deleted');
+}
+
 function addInventoryItem(){
   const { invName, invQty, invThreshold, invUnit } = state;
   if (!invName) { showToast('Enter an item name'); return; }
@@ -1181,6 +1285,7 @@ function exportBackup(){
       inventory: state.inventory,
       services: state.services,
       clients: state.clients,
+      expenses: state.expenses,
       exportedAt: Date.now()
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1210,9 +1315,10 @@ function importBackupFile(file){
       if (!data || !Array.isArray(data.appointments)) throw new Error('bad format');
       persist(data.appointments);
       if (Array.isArray(data.inventory)) persistInventory(data.inventory);
+      if (Array.isArray(data.expenses)) persistExpenses(data.expenses);
       if (Array.isArray(data.services)) persistServices(data.services);
       if (Array.isArray(data.clients)) persistClients(dedupeClients(reconcileClientsFromAppointments(data.clients, data.appointments)));
-      setState({ backupStatus: `Restored ${data.appointments.length} appointment(s), ${(data.inventory||[]).length} stock item(s), ${(data.clients||[]).length} client(s).` });
+      setState({ backupStatus: `Restored ${data.appointments.length} appointment(s), ${(data.inventory||[]).length} stock item(s), ${(data.clients||[]).length} client(s), ${liveExpenses(data.expenses).length} expense(s).` });
     } catch(e) { setState({ backupStatus: 'That file could not be read as a backup.' }); }
   };
   reader.readAsText(file);
@@ -1607,6 +1713,31 @@ const Actions = {
   })),
 
   onAddInventory: () => addInventoryItem(),
+  // Expenses
+  setInvTab: (id, value) => setState({ invTab: value }),
+  goExpenses: () => setState({ screen: 'inventory', invTab: 'expenses' }),
+  openExpenseForm: () => setState({ invTab: 'expenses', expenseFormOpen: true, expenseEditingId: null, expenseForm: emptyExpenseForm() }),
+  // "Bought more" on a stock card: the form opens with that item picked
+  buyMore: (id) => {
+    const item = state.inventory.find(i => i.id === id);
+    if (!item) return;
+    setState({ invTab: 'expenses', expenseFormOpen: true, expenseEditingId: null,
+      expenseForm: { ...emptyExpenseForm(), itemId: id, description: item.name, category: 'Supplies' } });
+  },
+  editExpense: (id) => {
+    const e = state.expenses.find(x => x.id === id);
+    if (!e) return;
+    setState({ expenseFormOpen: true, expenseEditingId: id, expenseForm: {
+      date: e.date || '', amount: String(e.amount), category: e.category || 'Other', description: e.description || '',
+      itemId: e.itemId || '', qty: e.qty ? String(e.qty) : '', newItemName: '', newItemUnit: '',
+      paymentMethod: e.paymentMethod || '', vendor: e.vendor || '', notes: e.notes || '' } });
+  },
+  cancelExpense: () => setState({ expenseFormOpen: false, expenseEditingId: null }),
+  saveExpense: () => saveExpense(),
+  deleteExpense: () => deleteExpense(state.expenseEditingId),
+  selectExpenseCategory: (id, value) => setState(s => ({ expenseForm: { ...s.expenseForm, category: value } })),
+  selectExpensePayment: (id, value) => setState(s => ({ expenseForm: { ...s.expenseForm, paymentMethod: value } })),
+  setExpenseFilter: (id, value) => setState({ expenseFilter: value }),
   incQty: (id) => adjustQty(id, 1),
   decQty: (id) => adjustQty(id, -1),
   deleteInvItem: (id) => {
@@ -1758,6 +1889,13 @@ function computeVals(){
   const periodCompleted = completed.filter(inPeriod);
   const periodNoShows = allNoShows.filter(inPeriod);
   const periodRevenue = periodCompleted.reduce((sum,a) => sum + (+a.price || 0), 0);
+  // Money out for the same period -> profit
+  const allExpenses = liveExpenses(s.expenses);
+  const periodExpenses = allExpenses.filter(e => e.date && inPeriod(e));
+  const periodSpent = periodExpenses.reduce((t, e) => t + (+e.amount || 0), 0);
+  const spendByCategory = byKey(periodExpenses.map(e => ({ ...e, price: e.amount })), e => e.category)
+    .sort((a,b) => b.revenue - a.revenue)
+    .map(c => ({ label: c.key, sub: `${c.count} purchase${c.count===1?'':'s'}`, valueLabel: fmtMoney(currency, c.revenue) }));
   const periodLabel = describePeriod(s.earningsFrom, s.earningsTo);
   const activePeriodPreset = matchPeriodPreset(s.earningsFrom, s.earningsTo, now);
   const periodPresetList = Object.keys(periodPresets(now)).map(k => ({ key: k, label: periodPresets(now)[k].label }));
@@ -1994,6 +2132,34 @@ function computeVals(){
     completedList, completedCount: periodCompleted.length,
     periodFrom: s.earningsFrom, periodTo: s.earningsTo, periodLabel,
     periodRevenue: Math.round(periodRevenue),
+    periodSpentLabel: fmtMoney(currency, periodSpent),
+    periodProfitLabel: (periodRevenue - periodSpent < 0 ? '−' : '') + fmtMoney(currency, Math.abs(periodRevenue - periodSpent)),
+    periodProfitNegative: periodRevenue - periodSpent < 0,
+    hasPeriodExpenses: periodExpenses.length > 0, periodExpenseCount: periodExpenses.length, spendByCategory,
+    expensesView: (() => {
+      const filter = s.expenseFilter || 'all';
+      const shown = allExpenses.filter(e => filter === 'all' || e.category === filter)
+        .sort((a,b) => (b.date || '').localeCompare(a.date || '') || (b.updatedAt || 0) - (a.updatedAt || 0));
+      const months = [];
+      shown.forEach(e => {
+        const key = (e.date || '').slice(0, 7);
+        let m = months[months.length - 1];
+        if (!m || m.key !== key) {
+          const [y, mo] = key.split('-').map(Number);
+          m = { key, label: y ? new Date(y, mo - 1, 1).toLocaleDateString('en-US', { month: 'long', year: 'numeric' }) : 'No date', total: 0, rows: [] };
+          months.push(m);
+        }
+        const item = e.itemId ? s.inventory.find(i => i.id === e.itemId) : null;
+        m.total += +e.amount || 0;
+        m.rows.push({ ...e, amountLabel: fmtMoney(currency, e.amount), dateLabel: fmtShortDate(e.date),
+          stockLabel: e.stockAdded ? `+${e.stockAdded}${item && item.unit ? ' ' + item.unit : ''} to ${item ? item.name : 'stock'}` : '' });
+      });
+      months.forEach(m => { m.totalLabel = fmtMoney(currency, m.total); });
+      const monthKey = todayStr.slice(0, 7); // the local todayStr string (shadows the helper here)
+      const thisMonth = allExpenses.filter(e => (e.date || '').slice(0, 7) === monthKey).reduce((t, e) => t + (+e.amount || 0), 0);
+      const usedCats = EXPENSE_CATEGORIES.filter(c => allExpenses.some(e => e.category === c));
+      return { months, thisMonthLabel: fmtMoney(currency, thisMonth), filters: usedCats.length > 1 ? ['all', ...usedCats] : [], filter, count: allExpenses.length };
+    })(),
     periodJobAvg: periodCompleted.length ? Math.round(periodRevenue / periodCompleted.length) : 0,
     activePeriodPreset, periodPresetList,
     noShowList, hasNoShows: noShowList.length > 0,
@@ -2454,6 +2620,10 @@ function renderEarnings(v){
       <div class="period-summary-label">${esc(v.periodLabel)}</div>
       <div class="period-summary-value">${esc(v.currency)}${v.periodRevenue}</div>
       <div class="period-summary-sub">${v.completedCount} job${v.completedCount === 1 ? '' : 's'}${v.completedCount ? ` &middot; ${esc(v.currency)}${v.periodJobAvg} avg` : ''}</div>
+      <div class="profit-row" id="profit-row">
+        <div><div class="profit-label">Spent</div><div class="profit-value">${esc(v.periodSpentLabel)}</div></div>
+        <div><div class="profit-label">Profit</div><div class="profit-value ${v.periodProfitNegative ? 'profit-value--neg' : 'profit-value--pos'}">${esc(v.periodProfitLabel)}</div></div>
+      </div>
     </div>`;
   // Everything below the summary is collapsed by default -- Asha mostly opens
   // History to check what she earned, and the full lists made the screen
@@ -2470,6 +2640,12 @@ function renderEarnings(v){
     completedBody = `<div class="empty-state">Nothing completed yet — mark bookings done from their detail screen.</div>`;
   }
   html += earningsSection('completed', 'Completed history', String(v.completedCount), completedBody);
+
+  if (v.hasPeriodExpenses) {
+    const body = `<div class="list-col">${v.spendByCategory.map(c => `<div class="list-row"><div><div class="list-row-label">${esc(c.label)}</div><div class="list-row-sub">${esc(c.sub)}</div></div><div class="list-row-value">${esc(c.valueLabel)}</div></div>`).join('')}</div>
+    <div class="edit-link" style="margin:-8px 0 16px" data-action="goExpenses">See all expenses &rarr;</div>`;
+    html += earningsSection('expenses', 'Spending', String(v.periodExpenseCount), body);
+  }
 
   if (v.hasNoShows) {
     let body = `<div class="appt-list">${v.noShowList.map(a => `
@@ -2656,9 +2832,87 @@ function renderDetail(v){
   return html;
 }
 
+function renderExpenseForm(v){
+  const s = state, f = s.expenseForm, cur = v.currency;
+  const item = f.itemId && f.itemId !== '__new' ? s.inventory.find(i => i.id === f.itemId) : null;
+  const hint = item && item.lastUnitCost && +f.qty > 0
+    ? `Last time ${fmtMoney(cur, item.lastUnitCost)} each — about ${fmtMoney(cur, item.lastUnitCost * +f.qty)} for ${f.qty}${item.unit ? ' ' + item.unit : ''}` : '';
+  return `<div class="inline-panel" id="expense-form">
+    <div class="inline-panel-title">${s.expenseEditingId ? 'Edit expense' : 'Record an expense'}</div>
+    <div class="field-stack" style="margin-top:0;margin-bottom:10px">
+      <div style="display:flex;gap:10px">
+        <input id="exp-date" type="date" class="field" style="flex:1" data-bind="expenseForm.date" value="${esc(f.date)}" aria-label="Date"/>
+        <input id="exp-amount" class="field" style="flex:1" inputmode="decimal" data-bind="expenseForm.amount" value="${esc(f.amount)}" placeholder="Amount ${esc(cur)}" aria-label="Amount"/>
+      </div>
+      <input id="exp-description" class="field" data-bind="expenseForm.description" value="${esc(f.description)}" placeholder="What was it? (e.g. Wax cans)"/>
+      <div class="payment-panel-title" style="margin-top:2px">Category</div>
+      <div class="payment-chip-row">
+        ${EXPENSE_CATEGORIES.map(c => `<div class="payment-chip ${f.category===c?'payment-chip--active':''}" data-action="selectExpenseCategory" data-value="${esc(c)}">${esc(c)}</div>`).join('')}
+      </div>
+      <div class="payment-panel-title" style="margin-top:2px">Adds to stock?</div>
+      <select id="exp-item" class="field" data-bind="expenseForm.itemId" aria-label="Stock item">
+        <option value="" ${!f.itemId?'selected':''}>No — not a stock item</option>
+        ${s.inventory.map(i => `<option value="${esc(i.id)}" ${f.itemId===i.id?'selected':''}>${esc(i.name)} (have ${esc(i.qty)}${i.unit ? ' ' + esc(i.unit) : ''})</option>`).join('')}
+        <option value="__new" ${f.itemId==='__new'?'selected':''}>+ New stock item…</option>
+      </select>
+      ${f.itemId === '__new' ? `<div style="display:flex;gap:10px">
+        <input id="exp-new-item" class="field" style="flex:2" data-bind="expenseForm.newItemName" value="${esc(f.newItemName)}" placeholder="Item name (e.g. Wax)"/>
+        <input id="exp-new-unit" class="field" style="flex:1" data-bind="expenseForm.newItemUnit" value="${esc(f.newItemUnit)}" placeholder="Unit (cans)"/>
+      </div>` : ''}
+      ${f.itemId ? `<input id="exp-qty" class="field" inputmode="decimal" data-bind="expenseForm.qty" value="${esc(f.qty)}" placeholder="How many did you buy?"/>` : ''}
+      ${hint ? `<div class="hint-text" style="margin:-2px 0 0">${esc(hint)}</div>` : ''}
+      <div class="payment-panel-title" style="margin-top:2px">Paid with</div>
+      <div class="payment-chip-row">
+        ${PAYMENT_METHODS.map(m => `<div class="payment-chip ${f.paymentMethod===m?'payment-chip--active':''}" data-action="selectExpensePayment" data-value="${esc(m)}">${esc(m)}</div>`).join('')}
+      </div>
+      <input id="exp-vendor" class="field" data-bind="expenseForm.vendor" value="${esc(f.vendor)}" placeholder="Store / vendor (optional)"/>
+      <textarea id="exp-notes" class="field textarea-small" data-bind="expenseForm.notes" placeholder="Notes (optional)">${esc(f.notes)}</textarea>
+    </div>
+    <div style="display:flex;gap:8px">
+      <div class="action-btn-secondary" style="flex:1" data-action="cancelExpense">Cancel</div>
+      <div class="btn-primary" style="flex:1;margin-top:0" data-action="saveExpense">Save</div>
+    </div>
+    ${s.expenseEditingId ? `<div class="delete-link" style="text-align:center;margin-top:10px" data-action="deleteExpense">Delete expense</div>` : ''}
+  </div>`;
+}
+
+function renderExpenses(v){
+  const s = state, ev = v.expensesView;
+  let html = `<div class="period-summary" style="margin-bottom:12px">
+    <div class="period-summary-label">Spent this month</div>
+    <div class="period-summary-value">${esc(ev.thisMonthLabel)}</div>
+    <div class="period-summary-sub">Profit for any period is on the History screen</div>
+  </div>`;
+  if (s.expenseFormOpen) html += renderExpenseForm(v);
+  else html += `<div class="btn-primary" style="margin:0 0 14px" data-action="openExpenseForm">+ Record an expense</div>`;
+  if (ev.filters.length) {
+    html += `<div class="period-presets">${ev.filters.map(c => `<div class="period-chip ${ev.filter===c?'period-chip--active':''}" data-action="setExpenseFilter" data-value="${esc(c)}">${c === 'all' ? 'All' : esc(c)}</div>`).join('')}</div>`;
+  }
+  if (!ev.count) {
+    html += `<div class="empty-state">No expenses yet. Record supplies, equipment, travel and other costs here to see your real profit.</div>`;
+    return html;
+  }
+  ev.months.forEach(m => {
+    html += `<div class="expense-month"><span>${esc(m.label)}</span><span>${esc(m.totalLabel)}</span></div>
+    <div class="list-col">${m.rows.map(e => `<div class="list-row expense-row" data-action="editExpense" data-id="${esc(e.id)}" style="cursor:pointer">
+      <div>
+        <div class="list-row-label">${esc(e.description)}</div>
+        <div class="list-row-sub">${esc(e.category)} &middot; ${esc(e.dateLabel)}${e.paymentMethod ? ` &middot; ${esc(e.paymentMethod)}` : ''}${e.vendor ? ` &middot; ${esc(e.vendor)}` : ''}</div>
+        ${e.stockLabel ? `<div class="list-row-sub" style="color:#256b3f">${esc(e.stockLabel)}</div>` : ''}
+      </div>
+      <div class="list-row-value">${esc(e.amountLabel)}</div>
+    </div>`).join('')}</div>`;
+  });
+  return html;
+}
+
 function renderInventory(v){
   const s = state;
-  let html = '<div>';
+  let html = `<div><div class="tabs">
+    <div class="tab ${s.invTab!=='expenses'?'tab--active':''}" data-action="setInvTab" data-value="stock">Stock</div>
+    <div class="tab ${s.invTab==='expenses'?'tab--active':''}" data-action="setInvTab" data-value="expenses">Expenses</div>
+  </div>`;
+  if (s.invTab === 'expenses') return html + renderExpenses(v) + '</div>';
   if (v.hasLowStock) html += `<div class="banner-warning">&#9888; ${v.lowStockCount} item(s) running low — restock soon.</div>`;
   html += `<div class="section-title">Stock on hand</div>`;
   if (v.hasInventory) {
@@ -2669,7 +2923,10 @@ function renderInventory(v){
             <div class="inv-name">${esc(i.name)}</div>
             ${i.lowStock ? '<div class="inv-low">Low stock</div>' : ''}
           </div>
-          <div class="inv-remove" data-action="deleteInvItem" data-id="${esc(i.id)}">Remove</div>
+          <div style="display:flex;gap:12px;align-items:center">
+            <div class="edit-link" data-action="buyMore" data-id="${esc(i.id)}">+ Bought more</div>
+            <div class="inv-remove" data-action="deleteInvItem" data-id="${esc(i.id)}">Remove</div>
+          </div>
         </div>
         <div class="qty-row">
           <div class="qty-btn" data-action="decQty" data-id="${esc(i.id)}" role="button" aria-label="Decrease ${esc(i.name)} quantity">&minus;</div>

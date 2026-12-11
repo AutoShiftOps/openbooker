@@ -371,3 +371,11 @@ html, body { margin: 0; background: #e8e7f2; }
 .item-price-row .field { flex: 0 0 110px; margin: 0; }
 .item-price-total { text-align: right; font-weight: 700; color: #2c2a52; font-size: 13.5px; margin: 2px 0 10px; }
 .service-row .service-price { flex: 0 0 96px; }
+
+/* ---- Expenses ---- */
+.profit-row { display: flex; justify-content: center; gap: 28px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed #dcd9ee; }
+.profit-value { font-family: 'Poppins', sans-serif; font-weight: 700; font-size: 17px; color: #2c2a52; margin-top: 2px; }
+.profit-value--pos { color: #1f7a45; }
+.profit-value--neg { color: #b3261e; }
+.expense-month { display: flex; justify-content: space-between; font-weight: 700; font-size: 13px; color: #453f78; margin: 4px 2px 8px; }
+.profit-label { font-size: 12px; color: #7d79a8; font-weight: 600; }
