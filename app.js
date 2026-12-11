@@ -1014,10 +1014,14 @@ function pullFromCloud(uid){
 }
 function pushToCloud(){
   if (!db || !auth.currentUser) return;
-  db.collection('users').doc(auth.currentUser.uid).set({
+  const payload = {
     appointments: state.appointments, inventory: state.inventory, services: state.services, clients: state.clients,
     blockedDates: state.blockedDates, businessProfile: state.businessProfile, expenses: state.expenses, updatedAt: Date.now()
-  }).catch(() => {});
+  };
+  // mergeFields: replace exactly these fields and leave the rest of the doc
+  // alone. A plain set() replaced the whole doc, which silently deleted
+  // fcmTokens (the devices registered for reminders) on every save.
+  db.collection('users').doc(auth.currentUser.uid).set(payload, { mergeFields: Object.keys(payload) }).catch(() => {});
 }
 function cloudSignIn(isSignUp){
   if (!state.authConsent) { setState({ cloudStatus: 'Please agree to the Terms and Privacy Policy first.' }); return; }

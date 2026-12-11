@@ -13,11 +13,8 @@ admin.initializeApp();
 // after initializeApp() since they call admin.firestore() at request time.
 Object.assign(exports, require('./stripe'));
 
-const REMINDER_MINUTES_BEFORE = 30;
-// Runs every 5 minutes; window is wider than the cron cadence so a slightly
-// delayed run never skips an appointment. `reminderSent` is the real guard
-// against sending the same reminder twice.
-const WINDOW_MINUTES = 10;
+const { runReminders } = require('./reminders');
+
 // Neutral fallback for any tenant doc that predates the timezone field --
 // deliberately not a real-world zone like America/Toronto, since that would
 // just be Asha's default leaking into every other tenant's fallback too.
@@ -29,57 +26,25 @@ function apptStartMillis(appt, tz) {
   return dt.isValid ? dt.toMillis() : null;
 }
 
+// Push reminder to the business owner's own devices (never to clients),
+// ~30 minutes before each upcoming booking. Logic lives in reminders.js.
 exports.sendAppointmentReminders = onSchedule('every 5 minutes', async () => {
   const db = admin.firestore();
   const messaging = admin.messaging();
-  const now = Date.now();
-  const windowCenter = now + REMINDER_MINUTES_BEFORE * 60000;
-  const windowStart = windowCenter - (WINDOW_MINUTES / 2) * 60000;
-  const windowEnd = windowCenter + (WINDOW_MINUTES / 2) * 60000;
-
-  const usersSnap = await db.collection('users').get();
-
-  for (const userDoc of usersSnap.docs) {
-    const data = userDoc.data();
-    const appointments = Array.isArray(data.appointments) ? data.appointments : [];
-    const tokens = Array.isArray(data.fcmTokens) ? data.fcmTokens : [];
-    if (!tokens.length) continue;
-    const tz = (data.businessProfile && data.businessProfile.timezone) || FALLBACK_TZ;
-
-    let changed = false;
-    const staleTokens = new Set();
-
-    for (const appt of appointments) {
-      if (appt.status !== 'upcoming' || appt.reminderSent) continue;
-      const startMs = apptStartMillis(appt, tz);
-      if (startMs == null || startMs < windowStart || startMs > windowEnd) continue;
-
-      const res = await messaging.sendEachForMulticast({
-        tokens,
-        notification: {
-          title: `Upcoming: ${appt.name || 'Appointment'}`,
-          body: `${appt.service || 'Appointment'} at ${appt.time} — leave soon if you're travelling.`
-        }
-      });
-      res.responses.forEach((r, i) => {
-        if (!r.success && r.error && (
-          r.error.code === 'messaging/registration-token-not-registered' ||
-          r.error.code === 'messaging/invalid-registration-token'
-        )) {
-          staleTokens.add(tokens[i]);
-        }
-      });
-
-      appt.reminderSent = true;
-      changed = true;
+  const sentDoc = uid => db.collection('users').doc(uid).collection('private').doc('reminders');
+  const result = await runReminders({
+    now: Date.now(),
+    startMillis: apptStartMillis,
+    listUsers: async () => (await db.collection('users').get()).docs.map(d => ({ uid: d.id, data: d.data() })),
+    readSent: async uid => { const d = await sentDoc(uid).get(); return d.exists ? (d.data().sent || {}) : {}; },
+    // Only this job writes that document, so replacing the map is safe.
+    writeSent: (uid, sent) => sentDoc(uid).set({ sent }),
+    // Atomic remove of dead device tokens -- touches nothing else on the doc.
+    removeTokens: (uid, tokens) => db.collection('users').doc(uid).update({ fcmTokens: admin.firestore.FieldValue.arrayRemove(...tokens) }),
+    send: async (tokens, notification) => {
+      const res = await messaging.sendEachForMulticast({ tokens, notification });
+      return res.responses.map(r => ({ success: r.success, errorCode: r.error && r.error.code }));
     }
-
-    if (changed) {
-      const update = { appointments };
-      if (staleTokens.size) {
-        update.fcmTokens = tokens.filter(t => !staleTokens.has(t));
-      }
-      await userDoc.ref.update(update);
-    }
-  }
+  });
+  if (result.sent) console.log(`Sent ${result.sent} reminder(s)`);
 });
